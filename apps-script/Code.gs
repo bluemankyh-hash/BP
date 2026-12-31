@@ -21,7 +21,7 @@ const CONFIG = {
   RECORD_COLUMNS: ['date', 'systolic', 'diastolic', 'pulse', 'weight_kg', 'run_km', 'memo', 'updated_at', 'pain', 'checks'],
   CHECK_ITEMS: ['술', '커피', '소염제', '흡연', '근력'], // 흡연:개비 수, 근력:버티기 세트 수를 붙일 수 있음 // 혈압에 영향을 주는 생활 체크 (하루 단위)
   PAIN_PARTS: ['허리', '골반', '허벅지', '무릎', '종아리', '발목'], // 통증 체크 부위
-  VERSION: 7, // 화면이 이 값을 보고 서버가 새 기능을 지원하는지 확인합니다 (3: 목표 체중, 4: 생활 체크·약 시작일, 5: 코스 저장, 6: 워치 수치·사진 칼로리, 7: 근력 기록)
+  VERSION: 8, // 화면이 이 값을 보고 서버가 새 기능을 지원하는지 확인합니다 (3: 목표 체중, 4: 생활 체크·약 시작일, 5: 코스 저장, 6: 워치 수치·사진 칼로리, 7: 근력 기록, 8: 카톡 연결 유지·러닝 두 번 저장 막기)
   MEAL_COLUMNS: ['id', 'date', 'meal', 'food', 'matched', 'qty', 'unit', 'kcal', 'sodium_mg', 'source', 'created_at'],
   CUSTOM_FOOD_COLUMNS: ['name', 'unit', 'kcal', 'sodium_mg', 'updated_at'],
   RESTAURANT_COLUMNS: ['id', 'name', 'category', 'address', 'phone', 'tip', 'link', 'created_at'],
@@ -291,9 +291,14 @@ function apiSaveRun(input) {
   let points = Array.isArray(input.points) ? input.points.slice(0, 600) : [];
   points = points.filter(function (p) { return Array.isArray(p) && isFinite(p[0]) && isFinite(p[1]); })
     .map(function (p) { return [Math.round(p[0] * 1e5) / 1e5, Math.round(p[1] * 1e5) / 1e5]; });
+  // 답을 못 받아 같은 러닝을 다시 보낸 경우에는 더하지 않습니다
+  const at = String(input.started_at || '').slice(0, 20);
+  if (at && Repo.listRuns().some(function (r) { return r.date === date && r.started_at.replace(/^0/, '') === at.replace(/^0/, '') && Math.abs(r.km - km) < 0.02; })) {
+    return { records: Repo.listRecords(), runs: runsForApp_() };
+  }
   const paceS = Math.round(dur / km);
   const run = {
-    id: 'run-' + Utilities.getUuid(), date: date, started_at: String(input.started_at || '').slice(0, 20),
+    id: 'run-' + Utilities.getUuid(), date: date, started_at: at,
     km: Math.round(km * 100) / 100, duration_s: Math.round(dur), pace: Math.floor(paceS / 60) + ':' + ('0' + (paceS % 60)).slice(-2),
     kcal: kcal, points: JSON.stringify(points), source: 'gps', created_at: nowText_(),
   };
@@ -559,7 +564,7 @@ function kakaoStatus_() {
 /** 카카오 로그인에서 돌아왔을 때: 코드를 토큰으로 바꿔 저장합니다. */
 function handleKakaoCallback_(p) {
   if (p.error) return page_('카카오톡 연결이 취소됐어요', '<p>' + escHtml_(p.error_description || p.error) + '</p>' + backLink_());
-  if (!keyOk_('ACTION_KEY', p.state)) return page_('연결할 수 없어요', '<p>앱의 알림 설정 화면에서 [카카오톡 연결하기]를 다시 눌러 주세요.</p>');
+  if (!keyOk_('ACTION_KEY', p.state)) return page_('연결할 수 없어요', '<p>앱의 [메뉴 → 설정]에서 [카카오톡 연결]을 다시 눌러 주세요.</p>');
   try {
     const tok = kakaoTokenRequest_({ grant_type: 'authorization_code', redirect_uri: webappUrl_(), code: p.code });
     saveKakaoToken_(tok);
@@ -588,7 +593,9 @@ function kakaoTokenRequest_(params) {
     if (/redirect/i.test(why)) hint = ' → 카카오 [카카오 로그인 → Redirect URI]에 웹앱 주소(…/exec)를 정확히 등록했는지 확인하세요.';
     else if (/client_secret|secret/i.test(why)) hint = ' → 카카오 [보안 → Client Secret] 값을 스크립트 속성 KAKAO_CLIENT_SECRET에 넣어 주세요.';
     else if (/KOE/i.test(why) || /invalid_client/i.test(why)) hint = ' → 카카오 로그인이 ON인지, REST API 키가 맞는지 확인하세요.';
-    throw new Error('카카오 토큰 오류: ' + why + hint);
+    const err = new Error('카카오 토큰 오류: ' + why + hint);
+    err.expired = body.error === 'invalid_grant'; // 연결 자체가 끝난 경우에만 true (잠깐 끊긴 오류와 구분)
+    throw err;
   }
   return body;
 }
@@ -606,12 +613,13 @@ function saveKakaoToken_(tok) {
 function kakaoAccessToken_() {
   const props = PropertiesService.getScriptProperties();
   const refresh = props.getProperty('KAKAO_REFRESH_TOKEN');
-  if (!refresh) throw new Error('카카오톡이 아직 연결되지 않았습니다. 앱의 🔔 알림 설정에서 연결해 주세요.');
+  if (!refresh) throw new Error('카카오톡이 아직 연결되지 않았습니다. 앱의 [메뉴 → 설정]에서 연결해 주세요.');
   const exp = Number(props.getProperty('KAKAO_ACCESS_EXPIRES') || 0);
   if (props.getProperty('KAKAO_ACCESS_TOKEN') && exp - Date.now() > 5 * 60 * 1000) return props.getProperty('KAKAO_ACCESS_TOKEN');
   try {
     saveKakaoToken_(kakaoTokenRequest_({ grant_type: 'refresh_token', refresh_token: refresh }));
   } catch (e) {
+    if (!e.expired) throw e; // 카카오나 인터넷이 잠깐 안 될 때는 연결을 지우지 않고 다음 알림 때 다시 시도합니다
     props.deleteProperty('KAKAO_REFRESH_TOKEN');
     throw new Error('카카오톡 연결이 만료됐습니다. 앱에서 다시 연결해 주세요. (' + e.message + ')');
   }
@@ -940,11 +948,17 @@ function handleAction_(p) {
   if (p.act === 'run') {
     const c = courses.filter(function (x) { return x.id === p.course; })[0];
     if (!c) return page_('코스를 찾지 못했어요', '<p>삭제된 코스일 수 있습니다.</p>' + backLink_());
+    // 앱에서 이미 적은 러닝을 카톡에서 한 번 더 적는 일이 없게, 그날 거리가 있으면 먼저 묻습니다
+    const had = (Repo.listRecords().filter(function (r) { return r.date === date; })[0] || {}).run_km || 0;
+    if (had >= c.km * 0.9 && p.more === undefined) {
+      return page_('이미 ' + had + 'km가 있어요', '<p>' + nice + ' 러닝이 이미 적혀 있습니다. 또 뛰셨을 때만 더해 주세요.</p>' +
+        '<a class="b o" href="' + escHtml_(actionLink_({ act: 'run', date: date, course: c.id, more: String(had) })) + '" target="_top">' + c.km + 'km 더하기</a>' + backLink_());
+    }
     const props = PropertiesService.getScriptProperties();
     let done = [];
     try { done = JSON.parse(props.getProperty('RUN_DONE') || '[]'); } catch (e) { done = []; }
-    const tag = date + '|' + c.id;
-    if (done.indexOf(tag) >= 0) return page_('이미 저장되어 있어요', '<p>' + nice + ' ' + escHtml_(c.name) + ' ' + c.km + 'km는 이미 기록했습니다.</p>' + backLink_());
+    const tag = date + '|' + c.id + (p.more === undefined ? '' : '|' + p.more); // 같은 단추를 두 번 누르거나 새로고침해도 한 번만
+    if (done.indexOf(tag) >= 0 && (p.more !== undefined || had >= c.km * 0.9)) return page_('이미 저장되어 있어요', '<p>' + nice + ' ' + escHtml_(c.name) + ' ' + c.km + 'km는 이미 기록했습니다.</p>' + backLink_());
     let total = c.km;
     withLock_(function () {
       addRunKm_(date, c.km);
